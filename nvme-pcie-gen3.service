@@ -1,0 +1,15 @@
+[Unit]
+Description=Force NVMe PCIe Root Port to Gen 3 (8.0 GT/s) for AER RxErr stability
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/set-nvme-pcie-gen3
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=sysinit.target

@@ -4,6 +4,26 @@ set -euo pipefail
 # Determine script directory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Optional flags
+FORCE_GEN3=0
+for arg in "$@"; do
+  case "$arg" in
+    --force-gen3)
+      FORCE_GEN3=1
+      ;;
+    -h|--help)
+      echo "Usage: sudo $0 [--force-gen3]"
+      echo "  --force-gen3  Also install and enable nvme-pcie-gen3.service on the SSD"
+      echo "                (recommended for drives that trigger PCIe Gen 4 AER RxErr storms)."
+      exit 0
+      ;;
+    *)
+      echo "[-] ERROR: Unknown option '$arg'. Use --help for usage." >&2
+      exit 1
+      ;;
+  esac
+done
+
 # --- CONFIGURATION TARGETS ---
 NVME_DEV="/dev/nvme0n1"
 NVME_PART="/dev/nvme0n1p1"
@@ -53,6 +73,19 @@ if [ ! -f "$SCRIPT_DIR/sync-boot-emmc.service" ]; then
   exit 1
 fi
 
+if [ "$FORCE_GEN3" -eq 1 ]; then
+  if ! command -v setpci >/dev/null 2>&1; then
+    echo "[-] ERROR: '--force-gen3' requires 'setpci' (install with: sudo apt install -y pciutils)." >&2
+    exit 1
+  fi
+  for f in set-nvme-pcie-gen3 nvme-pcie-gen3.service; do
+    if [ ! -f "$SCRIPT_DIR/$f" ]; then
+      echo "[-] ERROR: Companion file '$SCRIPT_DIR/$f' not found!" >&2
+      exit 1
+    fi
+  done
+fi
+
 # Ensure target SSD has enough capacity for current root
 ROOT_USED_KB=$(df -k --output=used / | tail -n 1 | tr -d ' ')
 DEV_SIZE_BYTES=$(blockdev --getsize64 "$NVME_DEV")
@@ -66,6 +99,9 @@ fi
 echo "[+] Current Root is on: $CURRENT_ROOT"
 echo "[+] Target NVMe Drive is: $NVME_DEV ($((DEV_SIZE_BYTES / 1024 / 1024 / 1024)) GB)"
 echo "[+] Companion sync files found in: $SCRIPT_DIR"
+if [ "$FORCE_GEN3" -eq 1 ]; then
+  echo "[+] PCIe Gen 3 stability service (nvme-pcie-gen3.service): ENABLED"
+fi
 echo ""
 read -r -p "WARNING: ALL DATA ON $NVME_DEV WILL BE ERASED. Continue? (y/N): " CONFIRM
 if [[ ! "$CONFIRM" =~ ^[yY]$ ]]; then
@@ -228,6 +264,18 @@ DPkg::Post-Invoke {
 };
 EOF
 echo "[+] Installed APT post-invoke hook on SSD"
+
+# 6g. Optionally install PCIe Gen 3 stability service on SSD
+if [ "$FORCE_GEN3" -eq 1 ]; then
+  cp "$SCRIPT_DIR/set-nvme-pcie-gen3" "$MNT_SSD/usr/local/sbin/set-nvme-pcie-gen3"
+  chmod +x "$MNT_SSD/usr/local/sbin/set-nvme-pcie-gen3"
+  cp "$SCRIPT_DIR/nvme-pcie-gen3.service" "$MNT_SSD/etc/systemd/system/nvme-pcie-gen3.service"
+  systemctl --root="$MNT_SSD" enable nvme-pcie-gen3.service 2>/dev/null || {
+    mkdir -p "$MNT_SSD/etc/systemd/system/sysinit.target.wants"
+    ln -sf /etc/systemd/system/nvme-pcie-gen3.service "$MNT_SSD/etc/systemd/system/sysinit.target.wants/"
+  }
+  echo "[+] Installed and enabled nvme-pcie-gen3.service on SSD"
+fi
 
 # 7. UPDATE GRUB ON eMMC AND MIRROR UPDATED GRUB CONFIG + INITIAL HASH TO SSD
 echo ""

@@ -30,6 +30,12 @@ chmod +x migrate_to_nvme.sh
 sudo ./migrate_to_nvme.sh
 ```
 
+> [!NOTE]
+> If you are using an NVMe drive known to hit PCIe Gen 4 `AER RxErr` storms on the Ventuno Q Ubuntu `6.8-qcom` kernel (see [PCIe Gen 4 Compatibility & AER `RxErr` Troubleshooting](#pcie-gen-4-compatibility--aer-rxerr-troubleshooting)), you can enable the Gen 3 stability service during migration:
+> ```bash
+> sudo ./migrate_to_nvme.sh --force-gen3
+> ```
+
 The script will automatically:
 
 * Verify disk space and partition boundaries.
@@ -89,6 +95,60 @@ You can also trigger a manual sync at any time:
 
 ```bash
 sudo /usr/local/sbin/sync-boot-emmc --force
+```
+
+---
+
+## PCIe Gen 4 Compatibility & AER `RxErr` Troubleshooting
+
+Some M.2 2230 NVMe SSDs on the Arduino Ventuno Q Ubuntu `6.8-qcom` image—particularly certain Western Digital / SanDisk OEM drives (for example, the Xbox Series X **WDC CH SN530** 1TB, which negotiates **PCIe Gen 4 x2** (`16.0 GT/s`) while reporting `max_link_speed: 8.0 GT/s`)—can trigger a continuous storm of PCIe Physical Layer correctable errors on the root port (`0001:00:00.0`):
+
+```text
+pcieport 0001:00:00.0: AER: Correctable error message received from 0001:00:00.0
+pcieport 0001:00:00.0: PCIe Bus Error: severity=Correctable, type=Physical Layer, (Receiver ID)
+pcieport 0001:00:00.0:    [ 0] RxErr                  (First)
+```
+
+Because hundreds of `RxErr` events per second flood the kernel ring buffer and get written back to the same NVMe drive by `systemd-journald`, this feedback loop can rapidly grow `/var/log/journal` to several gigabytes and trigger repeated `systemd-journald` 3-minute watchdog crashes (`SIGABRT` / Ubuntu crash popups).
+
+### Check Your Drive
+
+```bash
+./configure_nvme_gen3.sh --status
+```
+
+If `RxErr` (or `BadTLP` / `BadDLLP`) climbs continuously while running at `16.0 GT/s PCIe`, forcing the NVMe PCIe root port down to **PCIe Gen 3 (`8.0 GT/s`)** via `setpci` (`CAP_EXP+0x30.w=3:f` + `CAP_EXP+0x10.w=20:20`) resolves the physical-layer errors without touching PCIe ASPM or the UEFI device tree.
+
+### Fix on an Already-Migrated System
+
+```bash
+chmod +x configure_nvme_gen3.sh set-nvme-pcie-gen3
+sudo ./configure_nvme_gen3.sh --enable
+```
+
+This installs `/usr/local/sbin/set-nvme-pcie-gen3` and enables `nvme-pcie-gen3.service` so the link speed is downgraded early on every boot, switches the live link to `8.0 GT/s PCIe`, and monitors the AER counters for 10 seconds to confirm errors have stopped.
+
+> [!NOTE]
+> Verified on Ventuno Q (`6.8.0-1090-qcom`) with **WDC CH SN530 (Xbox Series X 1TB)**: downgrading `0001:00:00.0` from `16.0 GT/s` to `8.0 GT/s` dropped `RxErr` from ~300/sec to **`+0`** (including under sustained `fdatasync` NVMe write load) with default ASPM intact.
+
+To remove the Gen 3 override and restore default PCIe link negotiation on the next reboot:
+
+```bash
+sudo ./configure_nvme_gen3.sh --disable
+```
+
+### Optional: Clean Up Existing Journal Storm & Crash Reports
+
+If `systemd-journald` already crashed or accumulated gigabytes of AER logs before applying the fix:
+
+```bash
+sudo journalctl --vacuum-size=200M
+sudo rm -f /var/crash/_usr_lib_systemd_systemd-journald.0.*
+sudo tee /etc/systemd/journald.conf.d/size-limit.conf << 'EOF'
+[Journal]
+SystemMaxUse=200M
+EOF
+sudo systemctl restart systemd-journald
 ```
 
 ---

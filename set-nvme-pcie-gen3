@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve the PCIe Root Port BDF for nvme0 dynamically, with Ventuno Q default fallback
+resolve_root_port() {
+  local rp_path rp_bdf
+  if [[ -e /sys/class/nvme/nvme0/device ]]; then
+    rp_path=$(readlink -f /sys/class/nvme/nvme0/device/.. 2>/dev/null || true)
+    rp_bdf=$(basename "$rp_path")
+    if [[ "$rp_bdf" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]]; then
+      echo "$rp_bdf"
+      return 0
+    fi
+  fi
+  echo "0001:00:00.0"
+}
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo "[-] ERROR: This script must be run as root (use sudo)." >&2
+  exit 1
+fi
+
+if ! command -v setpci >/dev/null 2>&1; then
+  echo "[-] ERROR: 'setpci' not found. Install it with: sudo apt install -y pciutils" >&2
+  exit 1
+fi
+
+RP_BDF="${1:-$(resolve_root_port)}"
+RP_SYS="/sys/bus/pci/devices/${RP_BDF}"
+
+if [[ ! -r "${RP_SYS}/current_link_speed" ]]; then
+  echo "[set-nvme-pcie-gen3] PCIe Root Port ${RP_BDF} not present, skipping."
+  exit 0
+fi
+
+CUR_SPEED=$(cat "${RP_SYS}/current_link_speed")
+case "$CUR_SPEED" in
+  "2.5 GT/s PCIe"|"5.0 GT/s PCIe"|"8.0 GT/s PCIe")
+    echo "[set-nvme-pcie-gen3] ${RP_BDF} already at ${CUR_SPEED}."
+    exit 0
+    ;;
+esac
+
+echo "[set-nvme-pcie-gen3] Downgrading ${RP_BDF} from ${CUR_SPEED} to PCIe Gen 3 (8.0 GT/s)..."
+# Set Target Link Speed = 3 (8.0 GT/s, bits [3:0] only) while preserving other LnkCtl2 bits
+setpci -s "$RP_BDF" CAP_EXP+0x30.w=3:f
+# Trigger Link Retrain (bit 5 = 0x20 only) while preserving ASPM and other LnkCtl bits
+setpci -s "$RP_BDF" CAP_EXP+0x10.w=20:20
+sleep 1
+
+NEW_SPEED=$(cat "${RP_SYS}/current_link_speed")
+echo "[set-nvme-pcie-gen3] Current link speed on ${RP_BDF}: ${NEW_SPEED}"
+if [[ "$NEW_SPEED" != "8.0 GT/s PCIe" ]]; then
+  echo "[-] WARNING: Expected '8.0 GT/s PCIe' on ${RP_BDF}, got '${NEW_SPEED}'." >&2
+  exit 1
+fi
