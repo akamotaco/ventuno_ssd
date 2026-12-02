@@ -74,24 +74,22 @@ df -h /
 
 ## Post-Migration: Automatic Kernel Sync
 
-> ⚠️ **Unverified — not yet tested.** The steps in this section are a design proposal only and have **not been validated on hardware**. See [TODO](#todo) below.
+> [!WARNING]
+> **Experimental:** Automatic kernel/boot sync is still under hardware validation across real kernel `apt upgrade` cycles. Keep a rollback path ready (see [Emergency Rollback](#emergency-rollback)) and check [TODO](#todo) below.
 
 Because GRUB loads the initial kernel binary from the eMMC, future kernel upgrades (`apt upgrade`) need to mirror updated `/boot` files back to the eMMC.
 
-To automate this, set up the sync script and service:
+`migrate_to_nvme.sh` automatically installs and enables:
 
-1. Create `/usr/local/sbin/sync-boot-emmc` (included in the [blog guide]({{< ref "posts/qualcomm-dragonwing-nvme-migration.md" >}})).
-2. Enable the systemd shutdown service:
+1. `/usr/local/sbin/sync-boot-emmc` (syncs `/boot` changes from NVMe to eMMC, validates the NVMe root handoff, keeps GRUB's `search --fs-uuid` pointed at eMMC, and backs up the previous eMMC `grub.cfg` to `/boot/grub/grub.cfg.bak`).
+2. `/etc/apt/apt.conf.d/99-sync-boot-emmc` (`DPkg::Post-Invoke` hook).
+3. `sync-boot-emmc.service` (systemd shutdown/reboot safety net).
 
-   ```bash
-   sudo systemctl enable sync-boot-emmc.service
-   ```
+You can also trigger a manual sync at any time:
 
-3. Test manual sync at any time:
-
-   ```bash
-   sudo /usr/local/sbin/sync-boot-emmc
-   ```
+```bash
+sudo /usr/local/sbin/sync-boot-emmc --force
+```
 
 ---
 
@@ -99,7 +97,25 @@ To automate this, set up the sync script and service:
 
 If you ever need to revert to booting from the internal eMMC:
 
-* **From terminal:**
+* **From the GRUB menu (serial console / HDMI) — recommended:**
+
+  1. Interrupt the 3-second boot countdown.
+  2. Press <kbd>e</kbd> on the default entry.
+  3. Remove the trailing `root=UUID=... rootdelay=2` from the `linux` command line (leaving the first eMMC `root=UUID=...` intact).
+  4. Press <kbd>Ctrl</kbd>+<kbd>X</kbd> to boot directly into eMMC.
+  5. Once booted into eMMC, make the rollback permanent:
+
+     ```bash
+     sudo rm /etc/default/grub.d/zz-nvme-root.cfg
+     sudo update-grub
+     sudo reboot
+     ```
+
+  > [!TIP]
+  > If GRUB ever drops to a `grub>` prompt after a broken update, you can load the previous eMMC GRUB configuration with:
+  > `configfile /boot/grub/grub.cfg.bak`
+
+* **From terminal (when currently booted on eMMC):**
 
   ```bash
   sudo rm /etc/default/grub.d/zz-nvme-root.cfg
@@ -107,25 +123,17 @@ If you ever need to revert to booting from the internal eMMC:
   sudo reboot
   ```
 
-* **From the GRUB menu (serial console / HDMI):**
-
-  1. Interrupt the 3-second boot countdown.
-  2. Press <kbd>e</kbd> on the default entry.
-  3. Remove `root=UUID=... rootdelay=2` from the `linux` command line.
-  4. Press <kbd>Ctrl</kbd>+<kbd>X</kbd> to boot directly into eMMC.
+  > [!NOTE]
+  > Running `update-grub` while booted on **NVMe** generates `root=UUID=<NVME_UUID>` as the primary root device and will keep booting NVMe even without `zz-nvme-root.cfg`. To roll back permanently from terminal, boot into eMMC via the GRUB menu first (above), then run the commands on eMMC.
 
 ---
 
 ## TODO
 
-- [ ] **Post-Migration: Automatic Kernel Sync — untested.**
-  Neither `sync-boot-emmc` nor `sync-boot-emmc.service` has been run or verified.
-  Before documenting this as a supported workflow, confirm:
-  - [ ] The shutdown service still has the eMMC blocks writable and mounted at the point it runs (ordering vs. `umount.target`).
-  - [ ] The correct eMMC partition(s) are mirrored (`/boot`, `/boot/efi`, DTB/overlay paths) and that there is enough free space after several kernel generations.
-  - [ ] The sync survives a real `apt upgrade` that installs a new kernel + initramfs, and that the board boots the new kernel afterwards.
-  - [ ] Rollback via [`zz-nvme-root.cfg`](#emergency-rollback) still works after a sync has run.
-  - [ ] Whether an APT/`dpkg` hook (e.g. `/etc/apt/apt.conf.d/` or a `kernel_postinst` hook) is a safer trigger than a shutdown unit.
-
-  **Workaround until verified:** run `sudo /usr/local/sbin/sync-boot-emmc` manually after every kernel/initramfs update.
-- [ ] Add the tested sync script and unit file to this repo (currently only shown in the blog post).
+- [ ] **End-to-end verification of Automatic Kernel Sync after a real kernel `apt upgrade`.**
+  - [x] `sync-boot-emmc` and `sync-boot-emmc.service` added to the repo and installed by `migrate_to_nvme.sh`.
+  - [x] Fix initial migration ordering so SSD receives the updated `grub.cfg` and initial `boot-sync.hash` (preventing the first `apt install` from overwriting eMMC with a stale pre-migration `grub.cfg`).
+  - [x] Patch eMMC-bound `grub.cfg` during sync so `search --fs-uuid --set=root` stays on eMMC and GRUB menu rollback keeps working even after `update-grub` runs on NVMe.
+  - [ ] Confirm the shutdown service still has the eMMC blocks writable and mounted at the point it runs (ordering vs. `umount.target`).
+  - [ ] Confirm there is enough free space on eMMC after several kernel generations.
+  - [ ] Confirm a real `apt upgrade` that installs a new kernel + initramfs boots cleanly into the new kernel on NVMe afterwards.

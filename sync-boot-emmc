@@ -4,6 +4,13 @@ set -euo pipefail
 EMMC_DEV="/dev/mmcblk0p71"
 SYNC_MNT="/run/emmc_boot_sync"
 STATE_FILE="/var/lib/misc/boot-sync.hash"
+GRUB_SRC="/boot/grub/grub.cfg"
+TMP_GRUB=""
+
+if [ "$EUID" -ne 0 ]; then
+  echo "[-] ERROR: This script must be run as root (use sudo)." >&2
+  exit 1
+fi
 
 # Load dynamic EMMC_UUID captured during migration
 if [ -f /etc/default/sync-boot-emmc ]; then
@@ -27,13 +34,42 @@ if [ "${1:-}" != "--force" ] && [ -f "$STATE_FILE" ] && [ "$CURRENT_HASH" == "$(
   exit 0
 fi
 
-# 3. Verify eMMC root partition is present
+# 3. Verify eMMC root partition and UUIDs
 if [ ! -b "$EMMC_DEV" ]; then
   echo "[-] ERROR: eMMC partition $EMMC_DEV not found!" >&2
   exit 1
 fi
 
+NVME_UUID=$(blkid -s UUID -o value "$CURRENT_ROOT" || true)
+EMMC_UUID="${EMMC_UUID:-$(blkid -s UUID -o value "$EMMC_DEV" || true)}"
+
+if [ -z "$NVME_UUID" ] || [ -z "$EMMC_UUID" ]; then
+  echo "[-] ERROR: Could not determine NVMe (${NVME_UUID:-unknown}) or eMMC (${EMMC_UUID:-unknown}) UUID!" >&2
+  exit 1
+fi
+
+if [ "$NVME_UUID" = "$EMMC_UUID" ]; then
+  echo "[-] ERROR: NVMe and eMMC share the same UUID ($NVME_UUID). Refusing to sync." >&2
+  exit 1
+fi
+
+# 4. Validate source grub.cfg before touching eMMC
+if [ ! -f "$GRUB_SRC" ]; then
+  echo "[-] ERROR: $GRUB_SRC not found! Refusing to sync." >&2
+  exit 1
+fi
+
+if ! grep -Eq "^[[:space:]]*linux[[:space:]].*root=UUID=${NVME_UUID}([[:space:]]|$)" "$GRUB_SRC"; then
+  echo "[-] ERROR: $GRUB_SRC does not reference NVMe root UUID (${NVME_UUID})!" >&2
+  echo "    Refusing to overwrite eMMC GRUB config (would revert boot to eMMC)." >&2
+  echo "    Ensure /etc/default/grub.d/zz-nvme-root.cfg exists and run 'sudo update-grub'." >&2
+  exit 1
+fi
+
 cleanup() {
+  if [ -n "${TMP_GRUB:-}" ] && [ -f "$TMP_GRUB" ]; then
+    rm -f "$TMP_GRUB"
+  fi
   if mountpoint -q "$SYNC_MNT"; then
     umount "$SYNC_MNT" || true
   fi
@@ -41,11 +77,58 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# 5. Prepare an eMMC-safe grub.cfg from the NVMe grub.cfg:
+#    - Keep GRUB's boot-partition search pointing at eMMC (UEFI loads kernel/initrd from eMMC).
+#    - If update-grub ran on NVMe, restore the primary root=UUID= on linux lines back to eMMC
+#      while keeping the trailing zz-nvme-root.cfg handoff, preserving GRUB menu rollback.
+TMP_GRUB=$(mktemp)
+awk -v nvme="$NVME_UUID" -v emmc="$EMMC_UUID" '
+{
+  if ($0 ~ /^[[:space:]]*search[[:space:]]/ && $0 ~ /--fs-uuid/ && $0 ~ /--set=root/ && index($0, nvme) > 0) {
+    match($0, /^[[:space:]]*/)
+    indent = substr($0, 1, RLENGTH)
+    print indent "search --no-floppy --fs-uuid --set=root " emmc
+    next
+  }
+  if ($0 ~ /^[[:space:]]*linux[[:space:]]/) {
+    pat = "root=UUID=" nvme
+    first = index($0, pat)
+    if (first > 0) {
+      rest = substr($0, first + length(pat))
+      if (index(rest, pat) > 0) {
+        $0 = substr($0, 1, first - 1) "root=UUID=" emmc rest
+      }
+    }
+  }
+  print
+}' "$GRUB_SRC" > "$TMP_GRUB"
+
+if ! grep -Fq "search --no-floppy --fs-uuid --set=root ${EMMC_UUID}" "$TMP_GRUB" || \
+   ! grep -Eq "^[[:space:]]*linux[[:space:]].*root=UUID=${NVME_UUID}([[:space:]]|$)" "$TMP_GRUB"; then
+  echo "[-] ERROR: Patched GRUB config failed sanity check! Refusing to update eMMC." >&2
+  exit 1
+fi
+chmod --reference="$GRUB_SRC" "$TMP_GRUB" 2>/dev/null || chmod 600 "$TMP_GRUB"
+
 echo "[+] Changes detected in /boot. Syncing from NVMe to eMMC ($EMMC_DEV)..."
 mkdir -p "$SYNC_MNT"
 mount "$EMMC_DEV" "$SYNC_MNT"
 
-rsync -ax --delete --exclude='efi' /boot/ "$SYNC_MNT/boot/"
+rsync -ax --delete \
+  --exclude='efi' \
+  --exclude='grub/grubenv' \
+  --exclude='grub/grub.cfg' \
+  --exclude='grub/grub.cfg.bak' \
+  --exclude='grub/grub.cfg.tmp' \
+  /boot/ "$SYNC_MNT/boot/"
+
+mkdir -p "$SYNC_MNT/boot/grub"
+if [ -f "$SYNC_MNT/boot/grub/grub.cfg" ]; then
+  cp -a "$SYNC_MNT/boot/grub/grub.cfg" "$SYNC_MNT/boot/grub/grub.cfg.bak"
+fi
+cp -p "$TMP_GRUB" "$SYNC_MNT/boot/grub/grub.cfg.tmp"
+mv -f "$SYNC_MNT/boot/grub/grub.cfg.tmp" "$SYNC_MNT/boot/grub/grub.cfg"
+
 sync
 
 mkdir -p "$(dirname "$STATE_FILE")"

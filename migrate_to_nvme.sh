@@ -75,6 +75,7 @@ fi
 
 # Cleanup trap with rollback protection if aborted before completion
 MIGRATION_DONE=0
+GRUB_UPDATED=0
 cleanup() {
   echo "[*] Cleaning up temporary mounts..."
   umount "$MNT_CUR" 2>/dev/null || true
@@ -83,7 +84,10 @@ cleanup() {
   rmdir "$MNT_SSD" 2>/dev/null || true
   if [ "$MIGRATION_DONE" -eq 0 ] && [ -f /etc/default/grub.d/zz-nvme-root.cfg ]; then
     rm -f /etc/default/grub.d/zz-nvme-root.cfg
-    echo "[*] Rolled back incomplete GRUB drop-in on eMMC."
+    if [ "$GRUB_UPDATED" -eq 1 ]; then
+      update-grub >/dev/null 2>&1 || true
+    fi
+    echo "[*] Rolled back incomplete GRUB config on eMMC."
   fi
 }
 trap cleanup EXIT INT TERM
@@ -225,13 +229,31 @@ DPkg::Post-Invoke {
 EOF
 echo "[+] Installed APT post-invoke hook on SSD"
 
+# 7. UPDATE GRUB ON eMMC AND MIRROR UPDATED GRUB CONFIG + INITIAL HASH TO SSD
+echo ""
+echo "[6/6] Updating GRUB on eMMC and syncing boot state to SSD..."
+if [ -f /boot/grub/grub.cfg ] && [ ! -f /boot/grub/grub.cfg.bak ]; then
+  cp -a /boot/grub/grub.cfg /boot/grub/grub.cfg.bak
+  echo "[+] Backed up pre-migration eMMC GRUB config to /boot/grub/grub.cfg.bak"
+fi
+GRUB_UPDATED=1
+update-grub
+
+# Copy the newly generated grub.cfg to SSD so sync-boot-emmc never overwrites eMMC with a stale copy
+cp -a /boot/grub/grub.cfg "$MNT_SSD/boot/grub/grub.cfg"
+echo "[+] Mirrored updated /boot/grub/grub.cfg to SSD"
+
+# Seed initial /boot hash on SSD so the first unrelated apt install does not trigger a spurious sync
+INIT_BOOT_HASH=$(find "$MNT_SSD/boot" -xdev \( -type f -o -type l \) \
+  -not -path "$MNT_SSD/boot/efi*" \
+  -not -path "$MNT_SSD/boot/grub/grubenv" \
+  -printf '%P %T@ %s %l\n' | LC_ALL=C sort | sha256sum | awk '{print $1}')
+mkdir -p "$MNT_SSD/var/lib/misc"
+echo "$INIT_BOOT_HASH" > "$MNT_SSD/var/lib/misc/boot-sync.hash"
+echo "[+] Seeded initial /var/lib/misc/boot-sync.hash on SSD"
+
 umount "$MNT_SSD"
 rmdir "$MNT_SSD"
-
-# 7. UPDATE GRUB ON eMMC FOR INITIAL BOOT
-echo ""
-echo "[6/6] Updating GRUB on eMMC..."
-update-grub
 
 sync
 MIGRATION_DONE=1
